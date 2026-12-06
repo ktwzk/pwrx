@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PWRX</title>
+<style>
+html,body{height:100%;margin:0;background:#000}
+body{display:grid;place-items:center;overflow:hidden;cursor:pointer;-webkit-tap-highlight-color:transparent;user-select:none}
+body.light{background:#fff}
+img{width:100vmin;height:100vmin;display:block;pointer-events:none}
+#h{position:fixed;left:50%;bottom:5vh;width:6px;height:6px;margin-left:-3px;border-radius:50%;background:#fff;opacity:.18;animation:p 2s ease-in-out infinite;transition:opacity .5s;pointer-events:none}
+body.light #h{background:#000}
+body.on{cursor:default}
+body.on #h{opacity:0;animation:none}
+@keyframes p{50%{opacity:.55}}
+</style>
+</head>
+<body>
+<img id="g" alt="">
+<div id="h"></div>
+<audio id="a" preload="none" playsinline></audio>
+<script>
+const a=document.getElementById('a'),b=document.body;
+let t=null,s=0,st=0,o=[],i=0,e=0;
+const light=Math.random()<.5;
+if(light)b.classList.add('light');
+document.getElementById('g').src=light?'black.gif':'white.gif';
+const load=()=>fetch('./playlist.json',{cache:'no-store'}).then(r=>{if(!r.ok)throw new Error('playlist.json: '+r.status);return r.json()}).then(x=>x.map(u=>new URL(u,document.baseURI).href));
+load().then(x=>{t=x}).catch(()=>{});
+function sh(){o=t.map((_,k)=>k);for(let k=o.length-1;k>0;k--){const j=Math.floor(Math.random()*(k+1));[o[k],o[j]]=[o[j],o[k]]}i=0}
+function nx(){if(!t||!t.length)return;i++;if(i>=o.length)sh();a.src=t[o[i]];a.play().catch(()=>{})}
+function go(){
+  if(st)return;
+  if(!t){s=1;load().then(x=>{t=x;s=0;go()}).catch(()=>{s=0});return}
+  if(!t.length||s)return;
+  s=1;sh();a.src=t[o[0]];
+  const p=a.play();
+  if(p)p.then(()=>{st=1;s=0;b.classList.add('on')}).catch(()=>{s=0});
+  else{st=1;s=0;b.classList.add('on')}
+}
+document.addEventListener('pointerdown',go);
+a.addEventListener('playing',()=>{e=0});
+a.addEventListener('ended',()=>{if(st)nx()});
+a.addEventListener('error',()=>{if(st&&e++<5)setTimeout(nx,600)});
+</script>
+</body>
+</html>
