@@ -3,7 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
 <title>PWRX</title>
+<link rel="preconnect" href="https://cloud-api.yandex.net" crossorigin>
+<link rel="preconnect" href="https://downloader.disk.yandex.ru">
+<link rel="preconnect" href="https://mds.storage.yandex.net">
 <style>
 html,body{height:100%;margin:0;background:#000}
 body{display:grid;place-items:center;overflow:hidden;cursor:pointer;-webkit-tap-highlight-color:transparent;user-select:none}
@@ -20,29 +24,254 @@ body.on #h{opacity:0;animation:none}
 <img id="g" alt="">
 <div id="h"></div>
 <audio id="a" preload="none" playsinline></audio>
+<audio id="b" preload="none" playsinline></audio>
 <script>
-const a=document.getElementById('a'),b=document.body;
-let t=null,s=0,st=0,o=[],i=0,e=0;
+const FOLDER='https://disk.yandex.ru/d/rOGpj6mHuCWW2g';
+const API='https://cloud-api.yandex.net/v1/disk/public/resources';
+const LIST_KEY='pwrx:list:v1:'+FOLDER;
+const LIST_TTL=30*60*1000;      // refresh folder listing after 30 min
+const LINK_TTL=3*60*60*1000;    // Yandex signed links live 4h; keep a 1h safety margin
+const NEXT_AHEAD=30;            // if the early preload failed, retry this many seconds before the end
+const MAX_RETRIES=3;
+
+const A=document.getElementById('a'),B=document.getElementById('b'),body=document.body;
 const light=Math.random()<.5;
-if(light)b.classList.add('light');
+if(light)body.classList.add('light');
 document.getElementById('g').src=light?'black.gif':'white.gif';
-const load=()=>fetch('./playlist.json',{cache:'no-store'}).then(r=>{if(!r.ok)throw new Error('playlist.json: '+r.status);return r.json()}).then(x=>x.map(u=>new URL(u,document.baseURI).href));
-load().then(x=>{t=x}).catch(()=>{});
-function sh(){o=t.map((_,k)=>k);for(let k=o.length-1;k>0;k--){const j=Math.floor(Math.random()*(k+1));[o[k],o[j]]=[o[j],o[k]]}i=0}
-function nx(){if(!t||!t.length)return;i++;if(i>=o.length)sh();a.src=t[o[i]];a.play().catch(()=>{})}
-function go(){
-  if(st)return;
-  if(!t){s=1;load().then(x=>{t=x;s=0;go()}).catch(()=>{s=0});return}
-  if(!t.length||s)return;
-  s=1;sh();a.src=t[o[0]];
-  const p=a.play();
-  if(p)p.then(()=>{st=1;s=0;b.classList.add('on')}).catch(()=>{s=0});
-  else{st=1;s=0;b.classList.add('on')}
+let cur=A,snd=B;
+let tracks=null,order=[],orderNext=[],i=0;
+let started=false,starting=false,busy=false,recovering=false,retries=0;
+let hrefAt=0,waitTimer=0,sndIndex=-1,sndReady=false,preloading=false;
+const links=new Map(),pending=new Map();
+
+const qs=p=>Object.entries(p).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&');
+const listUrl=offset=>API+'?'+qs({public_key:FOLDER,limit:1000,offset});
+const linkUrl=path=>API+'/download?'+qs({public_key:FOLDER,path});
+
+function cacheGet(){
+  try{
+    const c=JSON.parse(localStorage.getItem(LIST_KEY)||'null');
+    if(c&&Array.isArray(c.tracks)&&c.tracks.length&&Date.now()-c.at<LIST_TTL)return c.tracks;
+  }catch(e){}
+  return null;
 }
+function cacheSet(list){
+  try{localStorage.setItem(LIST_KEY,JSON.stringify({at:Date.now(),tracks:list.map(t=>({name:t.name,path:t.path,size:t.size}))}))}catch(e){}
+}
+
+async function fetchList(){
+  const out=[];
+  let offset=0,total=Infinity,guard=0;
+  while(offset<total&&guard++<100){
+    const r=await fetch(listUrl(offset),{cache:'no-store'});
+    if(!r.ok)throw new Error('list '+r.status);
+    const d=await r.json(),e=d._embedded||{},page=e.items||[];
+    total=typeof e.total==='number'?e.total:page.length;
+    for(const it of page){
+      if(it.type==='file'&&/\.mp3$/i.test(it.name||''))out.push({name:it.name,path:it.path,size:it.size||0});
+    }
+    offset+=page.length;
+    if(!page.length)break;
+  }
+  return out;
+}
+
+let loadP=null;
+function load(){
+  if(loadP)return loadP;
+  const c=cacheGet();
+  if(c){tracks=c;loadP=Promise.resolve(c);return loadP;}
+  loadP=fetchList().then(list=>{
+    if(!list.length)throw new Error('empty folder');
+    tracks=list;
+    cacheSet(list);
+    return list;
+  }).catch(err=>{loadP=null;throw err;});
+  return loadP;
+}
+
+function hrefFor(t){
+  const c=links.get(t.path);
+  if(c&&Date.now()-c.at<LINK_TTL)return Promise.resolve(c);
+  let p=pending.get(t.path);
+  if(p)return p;
+  p=fetch(linkUrl(t.path),{cache:'no-store'})
+    .then(r=>{if(!r.ok)throw new Error('link '+r.status);return r.json()})
+    .then(d=>{
+      if(!d.href)throw new Error('no href');
+      const rec={href:d.href,at:Date.now()};
+      links.set(t.path,rec);
+      return rec;
+    })
+    .finally(()=>pending.delete(t.path));
+  pending.set(t.path,p);
+  return p;
+}
+
+function makeOrder(){
+  const o=tracks.map((_,k)=>k);
+  for(let k=o.length-1;k>0;k--){const j=Math.floor(Math.random()*(k+1));const x=o[k];o[k]=o[j];o[j]=x}
+  return o;
+}
+function resetOrder(){order=makeOrder();orderNext=makeOrder();i=0;}
+function peekNext(){return i+1<order.length?order[i+1]:orderNext[0];}
+function advance(){
+  if(i+1<order.length)i++;
+  else{order=orderNext;orderNext=makeOrder();i=0;}
+}
+
+function setSrc(el,rec){el.preload='auto';el.src=rec.href;el._at=rec.at;if(el===cur)hrefAt=rec.at;}
+
+function clearSnd(){
+  snd.pause();
+  snd.removeAttribute('src');
+  snd.load();
+  sndIndex=-1;sndReady=false;
+}
+
+function waitMeta(el){
+  return new Promise(res=>{
+    if(el.readyState>=1){res();return;}
+    let t=0;
+    const done=()=>{el.removeEventListener('loadedmetadata',done);el.removeEventListener('error',done);clearTimeout(t);res()};
+    t=setTimeout(done,8000);
+    el.addEventListener('loadedmetadata',done);
+    el.addEventListener('error',done);
+  });
+}
+
+function preload(){
+  if(!tracks||!order.length||preloading)return;
+  const idx=peekNext();
+  if(sndIndex===idx)return;
+  preloading=true;
+  sndIndex=idx;
+  hrefFor(tracks[idx]).then(rec=>{
+    if(sndIndex!==idx)return;
+    snd.preload='auto';
+    snd.src=rec.href;
+    snd._at=rec.at;
+    snd.load();
+    sndReady=true;
+  }).catch(()=>{
+    if(sndIndex===idx){sndIndex=-1;sndReady=false;}
+  }).finally(()=>{preloading=false;});
+}
+
+async function playIndex(index){
+  if(busy)return;
+  busy=true;
+  i=index;
+  try{
+    const rec=await hrefFor(tracks[order[i]]);
+    setSrc(cur,rec);
+    await cur.play();
+    retries=0;
+  }finally{busy=false;}
+}
+
+function ok(){starting=false;started=true;body.classList.add('on');preload();}
+
+function go(){
+  if(started||starting)return;
+  if(!tracks){
+    starting=true;
+    load().then(()=>{starting=false;go();}).catch(()=>{starting=false;});
+    return;
+  }
+  if(!tracks.length)return;
+  if(!order.length)resetOrder();
+  starting=true;
+  const rec=links.get(tracks[order[i]].path);
+  if(rec&&Date.now()-rec.at<LINK_TTL){
+    // Play synchronously inside the tap so mobile browsers keep the user gesture.
+    if(cur._at!==rec.at||!cur.src)setSrc(cur,rec);
+    const p=cur.play();
+    if(p&&p.then)p.then(ok).catch(()=>{starting=false;});
+    else ok();
+  }else{
+    playIndex(i).then(ok).catch(()=>{starting=false;});
+  }
+}
+
+function advancePlay(){
+  if(!started||busy||recovering)return;
+  const next=peekNext();
+  if(!sndReady||sndIndex!==next){
+    clearSnd();
+    advance();
+    playIndex(i).catch(()=>{if(started&&!recovering)recover();});
+    return;
+  }
+  const old=cur;
+  advance();
+  cur=snd;snd=old;
+  hrefAt=cur._at||Date.now();
+  const p=cur.play();
+  clearSnd();
+  if(p&&p.then)p.then(()=>{retries=0;}).catch(err=>{
+    if(err&&err.name==='NotAllowedError'){started=false;starting=false;body.classList.remove('on');}
+    else if(started&&!recovering)recover();
+  });
+  else retries=0;
+}
+
+async function recover(){
+  if(!started||recovering||busy)return;
+  recovering=true;
+  clearTimeout(waitTimer);
+  const t=tracks[order[i]],at=cur.currentTime||0;
+  links.delete(t.path);
+  try{
+    const rec=await hrefFor(t);
+    setSrc(cur,rec);
+    await waitMeta(cur);
+    await cur.play();
+    if(at>0){
+      try{cur.currentTime=at}catch(e){}
+      setTimeout(()=>{if(started&&!cur.paused&&cur.currentTime<at-1)try{cur.currentTime=at}catch(e){}},500);
+    }
+    retries=0;
+    recovering=false;
+  }catch(e){
+    recovering=false;
+    if(retries++<MAX_RETRIES)setTimeout(recover,800);
+    else{retries=0;advancePlay();}
+  }
+}
+
+function armWait(){
+  clearTimeout(waitTimer);
+  waitTimer=setTimeout(()=>{if(started&&!cur.paused&&cur.readyState<3)recover();},15000);
+}
+
+function bind(el){
+  el.addEventListener('playing',()=>{if(el!==cur)return;clearTimeout(waitTimer);retries=0;if(!started)ok();else preload();});
+  el.addEventListener('waiting',()=>{if(el!==cur||!started)return;armWait();});
+  el.addEventListener('timeupdate',()=>{
+    if(el!==cur)return;
+    if(cur.readyState>=3)clearTimeout(waitTimer);
+    if(!started||busy||!tracks)return;
+    const d=cur.duration;
+    if(!isFinite(d)||d<=0)return;
+    if(d-cur.currentTime<=NEXT_AHEAD)preload();
+  });
+  el.addEventListener('ended',()=>{if(el!==cur||!started)return;advancePlay();});
+  el.addEventListener('error',()=>{
+    if(el===cur){if(started&&!recovering)recover();}
+    else if(el===snd){sndReady=false;sndIndex=-1;}
+  });
+  el.addEventListener('play',()=>{if(el!==cur)return;if(started&&hrefAt&&Date.now()-hrefAt>LINK_TTL&&!recovering)recover();});
+}
+bind(A);bind(B);
 document.addEventListener('pointerdown',go);
-a.addEventListener('playing',()=>{e=0});
-a.addEventListener('ended',()=>{if(st)nx()});
-a.addEventListener('error',()=>{if(st&&e++<5)setTimeout(nx,600)});
+
+load().then(()=>{
+  if(!tracks||!tracks.length)return;
+  if(!order.length)resetOrder();
+  hrefFor(tracks[order[0]]).catch(()=>{});
+  preload();
+}).catch(()=>{});
 </script>
 </body>
 </html>
